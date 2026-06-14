@@ -1,17 +1,40 @@
+# pylint: disable=line-too-long, missing-function-docstring, missing-class-docstring, missing-module-docstring, invalid-name, too-few-public-methods, too-many-arguments, too-many-branches, too-many-statements, too-many-locals, too-many-nested-blocks, broad-exception-caught, consider-using-with
+
+import sys
+import subprocess
+import platform
 import csv
 import os
-import subprocess
-import tkinter as tk
-import shlex
-import platform
-import psutil
-import signal
+import re
+import shutil
 import time
-from threading import Thread
-from tkinter import filedialog
-from tkinter import ttk
-from tkmacosx import Button as MacButton
+import tkinter as tk
 from datetime import datetime
+from threading import Thread
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    import psutil
+except ImportError as install_error:
+    print("Installing missing package: psutil...")
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "psutil"])
+        import psutil
+    except (subprocess.CalledProcessError, OSError) as install_exc:
+        print(f"Failed to install psutil: {install_exc}")
+        sys.exit(1)
+
+if 'Darwin' in platform.system():
+    try:
+        from tkmacosx import Button as MacButton  # pylint: disable=import-error
+    except ImportError:
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "tkmacosx"])
+            from tkmacosx import Button as MacButton  # pylint: disable=import-error
+        except (subprocess.CalledProcessError, OSError):
+            MacButton = tk.Button
+else:
+    MacButton = tk.Button
 
 VIDEO_EXTENSIONS = ['.mp4', '.avi', '.mov', '.wmv', '.mkv', '.flv', '.webm', '.m4v', '.m4p', '.mpeg', '.mpg', '.3gp', '.3g2']
 
@@ -24,346 +47,460 @@ class VideoObject():
 
 # ========================= FUNCTIONS ==========================
 
-def isMacOs():
-    if 'Darwin' in platform.system():
+def clear_window(container):
+    for widget in container.winfo_children():
+        widget.destroy()
+
+def show_initial_ui(root):
+    clear_window(root)
+    label_select_directory = tk.Label(root, wraplength=450, justify="left", text="Select a directory to search for all video files within the chosen directory and all of its containing subdirectories", font=('Helvetica', 16))
+    label_select_directory.pack(fill=tk.X, pady=20, padx=20)
+
+    button_select_directory = tk.Button(root, text="Select Directory", width=20, command=lambda: select_directory(root))
+    button_select_directory.pack(pady=20)
+
+def apply_listbox_read_only_bindings(listbox):
+    listbox.bind('<<ListboxSelect>>', lambda e: "break")
+    listbox.bind('<Button-1>', lambda e: "break")
+    listbox.bind('<Button-2>', lambda e: "break")
+    listbox.bind('<Button-3>', lambda e: "break")
+    listbox.bind('<ButtonRelease-1>', lambda e: "break")
+    listbox.bind('<Double-1>', lambda e: "break")
+    listbox.bind('<Double-Button-1>', lambda e: "break")
+    listbox.bind('<B1-Motion>', lambda e: "break")
+
+def is_mac_os():
+    return 'Darwin' in platform.system()
+
+def is_windows_os():
+    return 'Windows' in platform.system()
+
+def is_linux_os():
+    return 'Linux' in platform.system()
+
+def get_ffmpeg_path():
+    if is_mac_os():
+        return './ffmpeg'
+    if is_windows_os():
+        return os.path.abspath(os.path.join(os.path.dirname(__file__), 'ffmpeg.exe'))
+    if is_linux_os():
+        return shutil.which('ffmpeg')
+    return None
+
+FFMPEG_PATH = r"F:\media-autobuild_suite-master\local64\bin-video\ffmpeg.exe"
+
+def check_ffmpeg_exists():
+    path = FFMPEG_PATH
+    if path and os.path.exists(path):
         return True
     return False
 
-def isWindowsOs():
-    if 'Windows' in platform.system():
-        return True
-    return False
-
-def isLinuxOs():
-    if 'Linux' in platform.system():
-        return True
-    return False
-
-def selectDirectory(root, label_select_directory, button_select_directory):
-    # root.withdraw()
+def select_directory(root):
     directory = filedialog.askdirectory()
 
     if len(directory) > 0:
-        label_select_directory.destroy()
-        button_select_directory.destroy()
-        afterDirectoryChosen(root, directory)
+        after_directory_chosen(root, directory)
 
-
-def convertTime(seconds):
+def convert_time(seconds):
     seconds = seconds % (24 * 3600)
     hour = seconds // 3600
     seconds %= 3600
     minutes = seconds // 60
     seconds %= 60
-    return "%d:%02d:%02d" % (hour, minutes, seconds)
+    return f"{hour}:{minutes:02d}:{seconds:02d}"
 
-def truncateFilename(input):
-    file_name, file_extension = os.path.splitext(input)
-    if isMacOs() and len(file_name) > 50:
-        truncated_string = file_name[0:49]
-        return f'{truncated_string}..{file_extension}'
-    elif isWindowsOs() and len(file_name) > 42:
-        truncated_string = file_name[0:41]
-        return f'{truncated_string}..{file_extension}'
-    else:
-        return input
+def truncate_filename(filename):
+    file_name, file_extension = os.path.splitext(filename)
+    if is_mac_os() and len(file_name) > 50:
+        truncated_string = file_name[:49]
+        return f"{truncated_string}..{file_extension}"
+    if is_windows_os() and len(file_name) > 42:
+        truncated_string = file_name[:41]
+        return f"{truncated_string}..{file_extension}"
+    return filename
 
-def countAllVideoFiles(dir):
-    total = 0
-    for root, dirs, files in os.walk(dir):
-        for file in files:
-            if file.lower().endswith(tuple(VIDEO_EXTENSIONS)):
-                total += 1
-    return total
-
-def getAllVideoFiles(dir):
+def find_all_videos(directory):
     videos_found_list = []
-    for root, dirs, files in os.walk(dir):
-        for file in files:
-            if file.lower().endswith(tuple(VIDEO_EXTENSIONS)):
-                videos_found_list.append(file)
-    videos_found_list.sort()
-    index = 1
+    for root, _, files in os.walk(directory):
+        for filename in files:
+            if filename.lower().endswith(tuple(VIDEO_EXTENSIONS)):
+                video_obj = VideoObject(filename, os.path.join(root, filename))
+                videos_found_list.append(video_obj)
+    videos_found_list.sort(key=lambda x: x.filename)
+    return videos_found_list
+
+def count_all_video_files(video_list):
+    return len(video_list)
+
+def get_all_video_files(video_list):
     sorted_videos_list = []
-    for video in videos_found_list:
-        sorted_videos_list.append(f' {index}:  {video}')
+    index = 1
+    for video in video_list:
+        sorted_videos_list.append(f' {index}:  {video.filename}')
         index += 1
     return sorted_videos_list
 
-def windowsFfmpegCpuCalculationPrimer():
-    # https://psutil.readthedocs.io/en/latest/#psutil.cpu_percent
-    # https://stackoverflow.com/questions/24367424/cpu-percentinterval-none-always-returns-0-regardless-of-interval-value-python
-    process_names = [proc for proc in psutil.process_iter()]
-    for proc in process_names:
-        if "ffmpeg" in proc.name():
-            cpu_usage = proc.cpu_percent()
+def verify_ffmpeg_still_running():
+    cpu_usage = 0.0
+    found = False
+    output = "CPU: ---"
+    num_cores = psutil.cpu_count() or 1
+    cached_proc = globals().get('g_cached_proc')
 
-def verify_ffmpeg_still_running(root):
-    ffmpeg_window = tk.Toplevel(root)
-    ffmpeg_window.resizable(False, False)
-    ffmpeg_window.geometry("400x150")
-    ffmpeg_window.title("Verify ffmpeg Status")
-    output = ''
-    cpu_usage = ''
+    if g_ffmpeg_pid:
+        try:
+            if not cached_proc or cached_proc.pid != g_ffmpeg_pid:
+                cached_proc = psutil.Process(g_ffmpeg_pid)
 
-    if isMacOs():
-        proc = subprocess.Popen("ps -Ao comm,pcpu -r | head -n 10 | grep ffmpeg", shell=True, stdout=subprocess.PIPE)
-        output = proc.communicate()[0].decode('utf-8').strip()
-        if "ffmpeg" in output:
-            cpu_usage = output.split()[1]
-            output = f"ffmpeg is currently running.\nffmpeg is currently using {cpu_usage}% of CPU"
-        else:
-            output = "ffmpeg is NOT currently running!"
-    if isWindowsOs():
-        windowsFfmpegCpuCalculationPrimer()
-        found = False
-        process_names = [proc for proc in psutil.process_iter()]
-        for proc in process_names:
-            if "ffmpeg" in proc.name():
-                cpu_usage = proc.cpu_percent()
+            if cached_proc.is_running() and "ffmpeg" in cached_proc.name().lower():
+                raw_cpu = cached_proc.cpu_percent(interval=None)
+                cpu_usage = round(raw_cpu / num_cores, 1)
+                output = f"CPU: {cpu_usage}% (ffmpeg)"
                 found = True
-                break
-        if found:
-            output = f"ffmpeg is currently running.\nffmpeg is currently using {cpu_usage}% of CPU"
-        else:
-            output = "ffmpeg is NOT currently running!"
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            cached_proc = None
 
-    label_ffmpeg_result = tk.Label(ffmpeg_window, width=375, text=output, font=('Helvetica', 14))
-    label_ffmpeg_result.pack(fill=tk.X, pady=20)
+    if not found:
+        ffmpeg_path = FFMPEG_PATH
+        for proc in psutil.process_iter(['name', 'exe']):
+            try:
+                if "ffmpeg" in proc.info['name'].lower():
+                    if ffmpeg_path and proc.info['exe'] and os.path.normpath(proc.info['exe']) == os.path.normpath(ffmpeg_path):
+                        raw_cpu = proc.cpu_percent(interval=0.1)
+                        cpu_usage = round(raw_cpu / num_cores, 1)
+                        if cpu_usage > 0:
+                            output = f"CPU: {cpu_usage}% (ffmpeg)"
+                            found = True
+                            break
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+
+    if found:
+        globals()['g_cached_proc'] = cached_proc
+
+    g_cpu_status.set(output)
 
 def kill_ffmpeg_warning(root, log_file):
     ffmpeg_kill_window = tk.Toplevel(root)
     ffmpeg_kill_window.resizable(False, False)
-    if isMacOs():
+    if is_mac_os():
         ffmpeg_kill_window.geometry("400x300")
-    elif isWindowsOs():
+    elif is_windows_os():
+        ffmpeg_kill_window.geometry("400x400")
+    elif is_linux_os():
         ffmpeg_kill_window.geometry("400x400")
     ffmpeg_kill_window.title("Safely Quit Program")
 
-    label_ffmpeg_kill = tk.Label(ffmpeg_kill_window, wraplength=375, width=375, text="This application spawns a subprocess named 'ffmpeg'. If this program is quit using the 'X' button, for example, the 'ffmpeg' subprocess will continue to run in the background of the host computer, draining the CPU resources. Clicking the button below will terminate the 'ffmpeg' subprocess and safely quit the application. This will prematurely end all video processing. Only do this if you want to safely exit the program and clean all subprocesses", font=('Helvetica', 14))
+    label_ffmpeg_kill = tk.Label(ffmpeg_kill_window, wraplength=375, width=375, text="This application spawns a subprocess named 'ffmpeg'. Clicking the button below will terminate the 'ffmpeg' subprocess and safely quit the application. This will prematurely end all video processing.", font=('Helvetica', 14))
     label_ffmpeg_kill.pack(fill=tk.X, pady=20)
 
-    if isMacOs():
-        # https://stackoverflow.com/questions/1529847/how-to-change-the-foreground-or-background-colour-of-a-tkinter-button-on-mac-os
-        button_kill_ffmpeg = MacButton(ffmpeg_kill_window, background='#E34234', borderless=1, foreground='white', text="Terminate Program", width=500, command=lambda: kill_ffmpeg(root, log_file))
-        button_kill_ffmpeg.pack(pady=10)
-    elif isWindowsOs():
-        button_kill_ffmpeg = tk.Button(ffmpeg_kill_window, background='#E34234', foreground='white', text="Terminate Program", width=200, command=lambda: kill_ffmpeg(root, log_file))
-        button_kill_ffmpeg.pack(pady=10)
+    button_kill_ffmpeg = tk.Button(ffmpeg_kill_window, background='#E34234', foreground='white', text="Terminate Program", width=25, command=lambda: kill_ffmpeg(root, log_file))
+    button_kill_ffmpeg.pack(pady=10)
 
 def kill_ffmpeg(root, log_file):
-    if isMacOs():
+    log_file.write('---USER MANUALLY TERMINATED PROGRAM---\n')
+    log_file.flush()
+
+    terminated = False
+
+    if g_ffmpeg_pid:
         try:
-            global g_mac_pid
-            log_file.write(f'---USER MANUALLY TERMINATED PROGRAM---\n')
-            os.killpg(os.getpgid(g_mac_pid), signal.SIGTERM)
-        except Exception as e:
-            log_file.write(f'ERROR in "kill_ffmpeg": {e}\n')
-            log_file.flush()
-    elif isWindowsOs():
-        try:
-            global g_windows_pid
-            # os.kill(g_windows_pid, signal.CTRL_C_EVENT)
-            # subprocess.Popen("taskkill /F /T /PID %i" % g_windows_pid, shell=True)
-            log_file.write(f'---USER MANUALLY TERMINATED PROGRAM---\n')
-            for proc in psutil.process_iter():
-                if proc.name() == "ffmpeg.exe" or proc.name() == "CorruptVideoInspector.exe":
-                    proc.kill()
-            log_file.flush()
-        except Exception as e:
-            log_file.write(f'ERROR in "kill_ffmpeg": {e}\n')
-            log_file.flush()
+            parent = psutil.Process(g_ffmpeg_pid)
+            for child in parent.children(recursive=True):
+                child.kill()
+            parent.kill()
+            terminated = True
+        except psutil.NoSuchProcess:
+            # Prozess bereits beendet, alles ok
+            terminated = True
+        except psutil.AccessDenied as exc:
+            log_file.write(f'Could not kill via PID {g_ffmpeg_pid}: {exc}\n')
+
+    if not terminated:
+        # Fallback: Nur ffmpeg Prozesse aus unserem Verzeichnis beenden
+        ffmpeg_path = FFMPEG_PATH
+        for proc in psutil.process_iter(['name', 'exe']):
+            try:
+                if "ffmpeg" in proc.info['name'].lower():
+                    # Nur killen, wenn es exakt unser Binary ist
+                    if ffmpeg_path and proc.info['exe'] and os.path.normpath(proc.info['exe']) == os.path.normpath(ffmpeg_path):
+                        proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    # Beende das Hauptprogramm
+    root.destroy()
+    os._exit(0)
 
 
-def estimatedTime(total_videos):
-    # estimating 3 mins per 2GB video file, on average
+def estimated_time(total_videos):
     total_minutes = total_videos * 3
-    # Get hours with floor division
     hours = total_minutes // 60
-    # Get additional minutes with modulus
     minutes = total_minutes % 60
-    # Create time as a string
-    time_string = "{} hours, {} minutes".format(hours, minutes)
-    return time_string
+    return f"{hours} hours, {minutes} minutes"
 
-
-def calculateProgress(count, total):
-    return "{0}%".format(int((count / total) * 100))
-
-def inspectVideoFiles(directory, tkinter_window, listbox_completed_videos, index_start, log_file, progress_bar):
+def open_log_file(log_path):
     try:
-        global g_count
-        global g_currently_processing
+        if not os.path.exists(log_path):
+            messagebox.showinfo("Info", "Log file does not exist yet.")
+            return
 
-        log_file.write('CREATED: _Logs.log\n')
-        log_file.write('CREATED: _Results.csv\n')
+        if is_windows_os():
+            os.startfile(log_path)
+        elif is_mac_os():
+            subprocess.call(['open', log_path])
+        elif is_linux_os():
+            subprocess.call(['xdg-open', log_path])
+    except (OSError, subprocess.SubprocessError) as e:
+        messagebox.showerror("Error", f"Could not open log file: {e}")
+
+
+def calculate_progress(count, total):
+    if total == 0:
+        return "0%"
+    return f"{int((count / total) * 100)}%"
+
+def inspect_video_files(directory, video_list, tkinter_window, listbox_completed_videos, index_start, log_file, progress_bar, buttons_frame):  # pylint: disable=too-many-arguments, too-many-positional-arguments, too-many-branches, too-many-statements, too-many-locals
+    global g_ffmpeg_pid  # pylint: disable=global-statement
+
+    def finish_ui():
+        try:
+            progress_bar.stop()
+            progress_bar['value'] = 100
+
+            if buttons_frame.winfo_exists():
+                buttons_frame.destroy()
+
+            # Check if we already have the finished frame to avoid duplicates if called multiple times
+            # Note: A more robust check might be needed if this function is called rapidly, but for this use case it's likely fine.
+
+            finished_buttons_frame = tk.Frame(tkinter_window)
+            finished_buttons_frame.pack(pady=10)
+
+            log_path = log_file.name
+
+            if is_mac_os():
+                button_restart = MacButton(finished_buttons_frame, text="Restart", width=230, command=lambda: show_initial_ui(tkinter_window))
+                button_restart.pack(side=tk.LEFT, padx=5)
+                button_open_log = MacButton(finished_buttons_frame, text="Open Log File", width=230, command=lambda: open_log_file(log_path))
+                button_open_log.pack(side=tk.LEFT, padx=5)
+            else:
+                button_restart = tk.Button(finished_buttons_frame, text="Restart", width=20, command=lambda: show_initial_ui(tkinter_window))
+                button_restart.pack(side=tk.LEFT, padx=5)
+                button_open_log = tk.Button(finished_buttons_frame, text="Open Log File", width=20, command=lambda: open_log_file(log_path))
+                button_open_log.pack(side=tk.LEFT, padx=5)
+        except tk.TclError:
+            pass
+
+    try:
+        # Log File Management inside Worker
+        # We need to make sure we didn't double-open or we rely on the handle passed to us.
+        # The handle 'log_file' is passed to this function.
+
+        # If index_start == 1, we might want to write the header here?
+        # The previous code wrote "CREATED: ...".
+
+        if index_start == 1:
+            log_file.write('CREATED: _Logs.log\n')
+            log_file.write('CREATED: _Results.csv\n')
+        else:
+            log_file.write('RESUMED: _Logs.log\n')
+            log_file.write('RESUMED: _Results.csv\n')
+
         log_file.write('=================================================================\n')
         log_file.flush()
 
-        # CSV Results file
         results_file_path = os.path.join(directory, '_Results.csv')
-        results_file_exists = os.path.isfile(results_file_path)
-        if results_file_exists:
+        if index_start == 1 and os.path.isfile(results_file_path):
             os.remove(results_file_path)
 
-        results_file = open(results_file_path, 'a+', encoding="utf8", newline='')
-        results_file_writer = csv.writer(results_file)
+        total_video_files = len(video_list)
+        base_real = os.path.realpath(directory)
+        target_real = os.path.realpath(results_file_path)
+        if os.path.commonpath([base_real, target_real]) != base_real:
+            raise Exception('Invalid file path')
+        with open(target_real, 'a' if index_start != 1 else 'w', encoding="utf8", newline='') as results_file:
+            results_file_writer = csv.writer(results_file)
+            if index_start == 1:
+                results_file_writer.writerow(['Video File', 'Corrupted'])
 
-        header = ['Video File', 'Corrupted']
-        results_file_writer.writerow(header)
-        results_file.flush()
+            start_time = datetime.now().strftime('%Y-%m-%d %I:%M %p')
 
-        totalVideoFiles = countAllVideoFiles(directory)
-        start_time = datetime.now().strftime('%Y-%m-%d %I:%M %p')
+            log_file.write(f'DIRECTORY: {directory}\n')
+            log_file.write(f'TOTAL VIDEO FILES FOUND: {total_video_files}\n')
+            log_file.write(f'STARTING FROM VIDEO INDEX: {index_start}\n')
+            log_file.write(f'START TIME: {start_time}\n')
+            log_file.write('=================================================================\n')
+            log_file.write('(DURATION IS IN HOURS:MINUTES:SECONDS)\n')
+            log_file.flush()
 
-        log_file.write(f'DIRECTORY: {directory}\n')
-        log_file.write(f'TOTAL VIDEO FILES FOUND: {totalVideoFiles}\n')
-        log_file.write(f'STARTING FROM VIDEO INDEX: {index_start}\n')
-        log_file.write(f'START TIME: {start_time}\n')
-        log_file.write('=================================================================\n')
-        log_file.write('(DURATION IS IN HOURS:MINUTES:SECONDS)\n')
-        log_file.flush()
+            count = 0
+            processed_count = 0
+            for video in video_list:
+                if index_start > count + 1:
+                    count += 1
+                    continue
 
-        all_videos_found = []
-        for root, dirs, files in os.walk(directory):
-            for filename in files:
-                if filename.lower().endswith(tuple(VIDEO_EXTENSIONS)):
-                    video_obj = VideoObject(filename, os.path.join(root, filename))
-                    all_videos_found.append(video_obj)
+                def update_listbox_processing(idx=count):
+                    listbox_completed_videos.itemconfig(idx, bg='yellow')
+                    listbox_completed_videos.see(idx)
+                tkinter_window.after(0, update_listbox_processing)
 
-        # Alphabetize list
-        all_videos_found.sort(key=lambda x: x.filename)
+                start_time = time.time()
 
-        count = 0
-        for video in all_videos_found:
-            if (index_start > count + 1):
+                g_progress.set(calculate_progress(count, total_video_files))
+
+                g_count.set(f"{count + 1} / {total_video_files}")
+
+                g_currently_processing.set(truncate_filename(video.filename))
+
+                proc = None
+                ffmpeg_path = FFMPEG_PATH
+
+                duration_str = "00:00:00"
+                try:
+                    dur_cmd = [ffmpeg_path, '-i', video.full_filepath]
+                    dur_kwargs = {}
+                    if is_windows_os():
+                        dur_kwargs['creationflags'] = 0x08000000
+                    with subprocess.Popen(dur_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', **dur_kwargs) as dur_proc:
+                        _, dur_err = dur_proc.communicate()
+                    dur_match = re.search(r"Duration:\s*(\d{2}:\d{2}:\d{2})", dur_err)
+                    if dur_match:
+                        duration_str = dur_match.group(1)
+                except (subprocess.SubprocessError, OSError):
+                    pass
+
+                cmd = [ffmpeg_path, '-v', 'error', '-progress', 'pipe:1', '-i', video.full_filepath, '-f', 'null', '-']
+
+                popen_kwargs = {}
+                if is_windows_os():
+                    popen_kwargs['creationflags'] = 0x08000000
+
+                with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', **popen_kwargs) as proc:
+                    g_ffmpeg_pid = proc.pid
+                    g_ffmpeg_pid_var.set(f"FFMPEG PID: {g_ffmpeg_pid}")
+
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        if "out_time=" in line:
+                            time_str = line.split('=')[1].strip().split('.')[0]
+                            g_currently_processing.set(f"Current File Progress ({time_str} / {duration_str})")
+
+                    output, error = proc.communicate()
+                    return_code = proc.returncode
+                g_ffmpeg_pid = None
+                g_ffmpeg_pid_var.set("FFMPEG PID: ---")
+
+                print(f"return_code= {return_code}\n")
+
+                is_corrupt = (return_code != 0) or (output and output.strip()) or (error and error.strip())
+
+                elapsed_time = time.time() - start_time
+                readable_time = convert_time(elapsed_time)
+                row = []
+                if not is_corrupt:
+                    print(f"\033[92mHEALTHY -> {video.filename}\033[00m")
+
+                    log_file.write('=================================================================\n')
+                    log_file.write(f'{video.filename}\n')
+                    log_file.write('STATUS: ✓ HEALTHY ✓\n')
+                    log_file.write(f'DURATION: {readable_time}\n')
+                    log_file.flush()
+
+                    row = [video.filename, 0]
+
+                    def update_listbox_healthy(idx=count):
+                        listbox_completed_videos.itemconfig(idx, bg='green')
+                        listbox_completed_videos.see(idx)
+                    tkinter_window.after(0, update_listbox_healthy)
+                else:
+                    print(f"\033[31mCORRUPTED -> {video.filename}\033[00m")
+
+                    log_file.write('=================================================================\n')
+                    log_file.write(f'{video.filename}\n')
+                    log_file.write('STATUS: X CORRUPT X\n')
+                    log_file.write(f'DURATION: {readable_time}\n')
+                    log_file.flush()
+
+                    row = [video.filename, 1]
+
+                    def update_listbox_corrupt(idx=count):
+                        listbox_completed_videos.itemconfig(idx, bg='red')
+                        listbox_completed_videos.see(idx)
+                    tkinter_window.after(0, update_listbox_corrupt)
+
+                results_file_writer.writerow(row)
+                results_file.flush()
+
                 count += 1
-                continue
+                processed_count += 1
 
-            start_time = time.time()
-
-            global g_progress
-            g_progress.set(calculateProgress(count, totalVideoFiles))
-            tkinter_window.update()
-
-            g_count.set(f"{count + 1} / {totalVideoFiles}")
-            tkinter_window.update()
-
-            g_currently_processing.set(truncateFilename(video.filename))
-            tkinter_window.update()
-
-            proc = ''
-            if isMacOs():
-                global g_mac_pid
-                proc = subprocess.Popen(f'./ffmpeg -v error -i {shlex.quote(video.full_filepath)} -f null - 2>&1', shell=True,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                g_mac_pid = proc.pid
-            elif isWindowsOs():
-                global g_windows_pid
-                ffmpeg_path = os.path.abspath(os.path.join(os.path.dirname(__file__), 'ffmpeg.exe'))
-                proc = subprocess.Popen(f'"{ffmpeg_path}" -v error -i "{video.full_filepath}" -f null error.log', shell=True,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                g_windows_pid = proc.pid
-            else:
-                # Linux not yet supported
-                exit()
-
-            output, error = proc.communicate()
-
-            # Debug
-            print(f'output= {output}\n')
-            print(f'error= {error}\n')
-
-            row_index = count
-            if (index_start != 1):
-                row_index = (count + 1) - index_start
-
-            ffmpeg_result = ''
-            if isMacOs():
-                ffmpeg_result = output
-            elif isWindowsOs():
-                ffmpeg_result = error
-
-            elapsed_time = time.time() - start_time
-            readable_time = convertTime(elapsed_time)
-            row = ''
-            if not ffmpeg_result:
-                # Healthy
-                print("\033[92m{0}\033[00m".format("HEALTHY -> {}".format(video.filename)), end='\n')  # red
-
-                log_file.write('=================================================================\n')
-                log_file.write(f'{video.filename}\n')
-                log_file.write('STATUS: ✓ HEALTHY ✓\n')
-                log_file.write(f'DURATION: {readable_time}\n')
-                log_file.flush()
-
-                row = [video.filename, 0]
-                listbox_completed_videos.insert(tk.END, f' {video.filename}')
-                listbox_completed_videos.itemconfig(row_index, bg='green')
-                tkinter_window.update()
-            else:
-                # Corrupt
-                print("\033[31m{0}\033[00m".format("CORRUPTED -> {}".format(video.filename)), end='\n')  # red
-
-                log_file.write('=================================================================\n')
-                log_file.write(f'{video.filename}\n')
-                log_file.write('STATUS: X CORRUPT X\n')
-                log_file.write(f'DURATION: {readable_time}\n')
-                log_file.flush()
-
-                row = [video.filename, 1]
-                listbox_completed_videos.insert(tk.END, f' {video.filename}')
-                listbox_completed_videos.itemconfig(row_index, bg='red')
-                tkinter_window.update()
-
-            results_file_writer.writerow(row)
-            results_file.flush()
-
-            count += 1
-
-            g_progress.set(calculateProgress(count, totalVideoFiles))
-            tkinter_window.update()
+                g_progress.set(calculate_progress(count, total_video_files))
 
         g_count.set("---")
         g_currently_processing.set("N/A")
-        progress_bar.stop()
-        progress_bar['value'] = 100
-        tkinter_window.update()
+        g_ffmpeg_pid_var.set("FFMPEG PID: ---")
 
-        results_file.flush()
-        results_file.close()
-
+        # Log success logic
         end_time = datetime.now().strftime('%Y-%m-%d %I:%M %p')
 
         print(f'Finished: {end_time}')
         log_file.write('=================================================================\n')
-        log_file.write(f'SUCCESSFULLY PROCESSED {(totalVideoFiles + 1) - index_start} VIDEO FILES\n')
+        log_file.write(f'SUCCESSFULLY PROCESSED {(total_video_files + 1) - index_start} VIDEO FILES\n')
         log_file.write(f'END TIME: {end_time}\n')
         log_file.write('=================================================================\n')
         log_file.flush()
-        log_file.close()
-    except Exception as e:
-        log_file.write(f'ERROR in "inspectVideoFiles" (aka main thread): {e}\n')
+
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        log_file.write(f'ERROR in "inspect_video_files" (aka main thread): {e}\n')
+        log_file.flush()
+    finally:
+        # The results file is managed by the context manager above.
+        try:
+            log_file.close()
+        except OSError:
+            pass
+
+        # Trigger UI Finish
+        tkinter_window.after(0, finish_ui)
+
+def start_program(directory, video_list, root, index_start):  # pylint: disable=too-many-branches, too-many-statements, too-many-locals, broad-exception-caught
+    try:
+        clear_window(root)
+
+        # Log file setup
+        log_file_path = os.path.join(directory, '_Logs.log')
+
+        # Only remove old log if we start from the beginning
+        if index_start == 1 and os.path.isfile(log_file_path):
+            os.remove(log_file_path)
+
+        base_real = os.path.realpath(directory)
+        target_real = os.path.realpath(log_file_path)
+        if os.path.commonpath([base_real, target_real]) != base_real:
+            raise Exception('Invalid file path')
+        log_file = open(target_real, 'a', encoding="utf8")
+
+        # Logging Header
+        log_file.write('=================================================================\n')
+        if index_start == 1:
+            log_file.write('                CORRUPT VIDEO FILE INSPECTOR\n')
+        else:
+            log_file.write(f'                RESUMING SCAN (Start Index: {index_start})\n')
+        log_file.write('=================================================================\n')
         log_file.flush()
 
-def start_program(directory, root, index_start, log_file, label_chosen_directory, label_chosen_directory_var, label_video_count, label_video_count_var, label_index_start, entry_index_input, label_explanation, button_start, listbox_completed_videos):
-    try:
-        label_chosen_directory.destroy()
-        label_chosen_directory_var.destroy()
-        label_video_count.destroy()
-        label_video_count_var.destroy()
-        label_index_start.destroy()
-        entry_index_input.destroy()
-        label_explanation.destroy()
-        button_start.destroy()
-        listbox_completed_videos.destroy()
+        progress_frame = tk.Frame(root)
+        progress_frame.pack(pady=10)
 
-        label_progress_text = tk.Label(root, text="Progress:", font=('Helvetica Bold', 18))
-        label_progress_text.pack(fill=tk.X, pady=10)
+        label_progress_text = tk.Label(progress_frame, text="Progress:", font=('Helvetica Bold', 30))
+        label_progress_text.pack(side=tk.LEFT, padx=(0, 10))
 
         g_progress.set("0%")
-        label_progress_var = tk.Label(root, textvariable=g_progress, font=('Helvetica', 50))
-        label_progress_var.pack(fill=tk.X, pady=(0, 10))
+        label_progress_var = tk.Label(progress_frame, textvariable=g_progress, font=('Helvetica Bold', 30))
+        label_progress_var.pack(side=tk.LEFT)
 
         progress_bar = ttk.Progressbar(root, orient="horizontal", mode="indeterminate", length=300)
         progress_bar.pack(pady=(0, 20))
@@ -380,51 +517,82 @@ def start_program(directory, root, index_start, log_file, label_chosen_directory
         label_currently_processing_var = tk.Label(root, textvariable=g_currently_processing, font=('Helvetica', 16))
         label_currently_processing_var.pack(fill=tk.X, pady=(0, 10))
 
-        listbox_completed_videos = tk.Listbox(root, font=('Helvetica', 16))
-        listbox_completed_videos.pack(expand=False, fill=tk.BOTH, side=tk.TOP, padx=10, pady=10)
-        listbox_completed_videos.bind('<<ListboxSelect>>', lambda e: "break")
-        listbox_completed_videos.bind('<Button-1>', lambda e: "break")
-        listbox_completed_videos.bind('<Button-2>', lambda e: "break")
-        listbox_completed_videos.bind('<Button-3>', lambda e: "break")
-        listbox_completed_videos.bind('<ButtonRelease-1>', lambda e: "break")
-        listbox_completed_videos.bind('<Double-1>', lambda e: "break")
-        listbox_completed_videos.bind('<Double-Button-1>', lambda e: "break")
-        listbox_completed_videos.bind('<B1-Motion>', lambda e: "break")
+        frame_listbox = tk.Frame(root)
+        frame_listbox.pack(expand=False, fill=tk.BOTH, side=tk.TOP, padx=10, pady=10)
 
-        button_ffmpeg_verify = tk.Button(root, text="ffmpeg Status", width=200, command=lambda: verify_ffmpeg_still_running(root))
-        button_ffmpeg_verify.pack(pady=10)
+        scrollbar = tk.Scrollbar(frame_listbox)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        if isMacOs():
+        listbox_completed_videos = tk.Listbox(frame_listbox, font=('Helvetica', 16), yscrollcommand=scrollbar.set)
+        listbox_completed_videos.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=listbox_completed_videos.yview)
+
+        apply_listbox_read_only_bindings(listbox_completed_videos)
+
+        for i, video in enumerate(video_list):
+            listbox_completed_videos.insert(tk.END, f' {video.filename}')
+            listbox_completed_videos.itemconfig(i, bg='#d3d3d3')
+
+        buttons_frame = tk.Frame(root)
+        buttons_frame.pack(pady=(10, 5))
+
+        log_path = log_file.name
+
+        if is_mac_os():
             # https://stackoverflow.com/questions/1529847/how-to-change-the-foreground-or-background-colour-of-a-tkinter-button-on-mac-os
-            button_kill_ffmpeg = MacButton(root, background='#E34234', borderless=1, foreground='white', text="Safely Quit", width=500, command=lambda: kill_ffmpeg_warning(root, log_file))
-            button_kill_ffmpeg.pack(pady=10)
-        elif isWindowsOs():
-            button_kill_ffmpeg = tk.Button(root, background='#E34234', foreground='white', text="Safely Quit", width=200, command=lambda: kill_ffmpeg_warning(root, log_file))
-            button_kill_ffmpeg.pack(pady=10)
+            button_kill_ffmpeg = MacButton(buttons_frame, background='#E34234', borderless=1, foreground='white', text="Safely Quit", width=230, command=lambda: kill_ffmpeg_warning(root, log_file))
+            button_kill_ffmpeg.pack(side=tk.LEFT, padx=5)
+            button_open_log = MacButton(buttons_frame, text="Open Log File", width=230, command=lambda: open_log_file(log_path))
+            button_open_log.pack(side=tk.LEFT, padx=5)
+        elif is_windows_os():
+            button_kill_ffmpeg = tk.Button(buttons_frame, background='#E34234', foreground='white', text="Safely Quit", width=20, command=lambda: kill_ffmpeg_warning(root, log_file))
+            button_kill_ffmpeg.pack(side=tk.LEFT, padx=5)
+            button_open_log = tk.Button(buttons_frame, text="Open Log File", width=20, command=lambda: open_log_file(log_path))
+            button_open_log.pack(side=tk.LEFT, padx=5)
+        elif is_linux_os():
+            button_kill_ffmpeg = tk.Button(buttons_frame, background='#E34234', foreground='white', text="Safely Quit", width=20, command=lambda: kill_ffmpeg_warning(root, log_file))
+            button_kill_ffmpeg.pack(side=tk.LEFT, padx=5)
+            button_open_log = tk.Button(buttons_frame, text="Open Log File", width=20, command=lambda: open_log_file(log_path))
+            button_open_log.pack(side=tk.LEFT, padx=5)
 
-        thread = Thread(target=inspectVideoFiles, args=(directory, root, listbox_completed_videos, index_start, log_file, progress_bar))
+        g_cpu_status.set("CPU: ---")
+        label_cpu_status = tk.Label(root, textvariable=g_cpu_status, font=('Helvetica Bold', 12))
+        label_cpu_status.pack(pady=(0, 5))
+
+        g_ffmpeg_pid_var.set("FFMPEG PID: ---")
+        label_ffmpeg_pid = tk.Label(root, textvariable=g_ffmpeg_pid_var, font=('Helvetica', 10))
+        label_ffmpeg_pid.pack(pady=(0, 10))
+
+        # Automatisches Update des CPU-Status alle 1 Sekunde starten
+        def auto_update_cpu():
+            if thread.is_alive():
+                verify_ffmpeg_still_running()
+                root.after(1000, auto_update_cpu)
+            else:
+                g_cpu_status.set("CPU: Finished")
+
+        thread = Thread(
+            target=inspect_video_files,
+            args=(directory, video_list, root, listbox_completed_videos, index_start, log_file, progress_bar, buttons_frame),  # pylint: disable=too-many-positional-arguments
+        )
         thread.start()
-    except Exception as e:
+
+        # CPU Update verzögert starten
+        root.after(2000, auto_update_cpu)
+    except Exception as e:  # pylint: disable=broad-exception-caught
         log_file.write(f'ERROR in "start_program": {e}\n')
         log_file.flush()
 
-def afterDirectoryChosen(root, directory):
-    # Log file
-    log_file_path = os.path.join(directory, '_Logs.log')
-    log_file_exists = os.path.isfile(log_file_path)
-    if log_file_exists:
-        os.remove(log_file_path)
-    log_file = open(log_file_path, 'a', encoding="utf8")
+def after_directory_chosen(root, directory):  # pylint: disable=too-many-statements, too-many-locals
+    if not check_ffmpeg_exists():
+        messagebox.showerror("FFmpeg Missing", "The FFmpeg binary was not found in the application directory. Please ensure 'ffmpeg' (macOS) or 'ffmpeg.exe' (Windows) is present.")
+        show_initial_ui(root)
+        return
 
-    # Logging
-    print('CORRUPT VIDEO FILE INSPECTOR')
-    print('')
-    log_file.write('=================================================================\n')
-    log_file.write('                CORRUPT VIDEO FILE INSPECTOR\n')
-    log_file.write('=================================================================\n')
-    log_file.flush()
+    clear_window(root)
 
-    totalVideos = countAllVideoFiles(directory)
+    video_list = find_all_videos(directory)
+    total_videos = len(video_list)
 
     label_chosen_directory = tk.Label(root, text="Chosen directory:", font=('Helvetica Bold', 18))
     label_chosen_directory.pack(fill=tk.X, pady=5)
@@ -433,27 +601,28 @@ def afterDirectoryChosen(root, directory):
 
     label_video_count = tk.Label(root, text="Total number of videos found:", font=('Helvetica Bold', 18))
     label_video_count.pack(fill=tk.X, pady=5)
-    label_video_count_var = tk.Label(root, text=f"{totalVideos}", font=('Helvetica', 16))
+    label_video_count_var = tk.Label(root, text=str(total_videos), font=('Helvetica', 16))
     label_video_count_var.pack(fill=tk.X, pady=(5, 20))
 
-    listbox_videos_found_with_index = tk.Listbox(root, font=('Helvetica', 16), width=480)
-    listbox_videos_found_with_index.pack(padx=10)
-    listbox_videos_found_with_index.bind('<<ListboxSelect>>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<Button-1>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<Button-2>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<Button-3>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<ButtonRelease-1>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<Double-1>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<Double-Button-1>', lambda e: "break")
-    listbox_videos_found_with_index.bind('<B1-Motion>', lambda e: "break")
+    frame_listbox = tk.Frame(root)
+    frame_listbox.pack(padx=10, fill=tk.BOTH, expand=False)
 
-    all_videos_found = getAllVideoFiles(directory)
-    for video in all_videos_found:
+    scrollbar = tk.Scrollbar(frame_listbox)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    listbox_videos_found_with_index = tk.Listbox(frame_listbox, font=('Helvetica', 16), width=480, yscrollcommand=scrollbar.set)
+    listbox_videos_found_with_index.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.config(command=listbox_videos_found_with_index.yview)
+
+    apply_listbox_read_only_bindings(listbox_videos_found_with_index)
+
+    all_videos_found_formatted = get_all_video_files(video_list)
+    for video in all_videos_found_formatted:
         listbox_videos_found_with_index.insert(tk.END, video)
     root.update()
 
     label_index_start = tk.Label(root,
-                                 text=f"Start at video index (1 - {countAllVideoFiles(directory)}):",
+                                 text=f"Start at video index (1 - {total_videos}):",
                                  font=('Helvetica Bold', 18))
     label_index_start.pack(fill=tk.X, pady=5)
 
@@ -467,8 +636,23 @@ def afterDirectoryChosen(root, directory):
                                  font=('Helvetica Italic', 12))
     label_explanation.pack(fill=tk.X, pady=5, padx=20)
 
-    if totalVideos > 0:
-        button_start = tk.Button(root, text="Start Inspecting", width=25, command=lambda: start_program(directory, root, int(entry_index_input.get()), log_file, label_chosen_directory, label_chosen_directory_var, label_video_count, label_video_count_var, label_index_start, entry_index_input, label_explanation, button_start, listbox_videos_found_with_index))
+    def on_start_click():
+        try:
+            val = int(entry_index_input.get())
+            if val < 1:
+                raise ValueError("Video index must be at least 1.")
+            if val > total_videos:
+                messagebox.showerror("Invalid Input", f"Start index cannot be greater than total videos ({total_videos}).")
+                return
+
+            # Start program handles the actual start logic
+            start_program(directory, video_list, root, val)
+
+        except ValueError:
+            messagebox.showerror("Invalid Input", "Please enter a valid numeric start index.")
+
+    if total_videos > 0:
+        button_start = tk.Button(root, text="Start Inspecting", width=25, command=on_start_click)
         button_start.pack(pady=20)
     else:
         root.withdraw()
@@ -480,33 +664,29 @@ def afterDirectoryChosen(root, directory):
         label_error_msg = tk.Label(error_window, width=375, text="No video files found in selected directory!", font=('Helvetica', 14))
         label_error_msg.pack(fill=tk.X, pady=20)
 
-        button_exit = tk.Button(error_window, text="Exit", width=30, command=lambda: exit())
+        button_exit = tk.Button(error_window, text="Exit", width=30, command=lambda: sys.exit(0))
         button_exit.pack()
 
 # ========================= MAIN ==========================
 
-if isLinuxOs():
-    # Linux not yet supported
-    exit()
-
-root = tk.Tk()
-root.title("Corrupt Video Inspector")
-if isMacOs():
-    root.geometry("500x650")
-if isWindowsOs():
-    root.geometry("500x750")
+main_root = tk.Tk()
+main_root.title("Corrupt Video Inspector")
+if is_mac_os():
+    main_root.geometry("500x650")
+if is_windows_os():
+    main_root.geometry("500x750")
     icon_path = os.path.abspath(os.path.join(os.path.dirname(__file__), 'icon.ico'))
-    root.iconbitmap(default=icon_path)
+    main_root.iconbitmap(default=icon_path)
+if is_linux_os():
+    main_root.geometry("500x750")
 g_progress = tk.StringVar()
 g_count = tk.StringVar()
 g_currently_processing = tk.StringVar()
-g_mac_pid = ''
-g_windows_pid = ''
+g_cpu_status = tk.StringVar()
+g_ffmpeg_pid_var = tk.StringVar()
+g_cached_proc = None
+g_ffmpeg_pid = None
 
-label_select_directory = tk.Label(root, wraplength=450, justify="left", text="Select a directory to search for all video files within the chosen directory and all of its containing subdirectories", font=('Helvetica', 16))
-label_select_directory.pack(fill=tk.X, pady=20, padx=20)
+show_initial_ui(main_root)
 
-button_select_directory = tk.Button(root, text="Select Directory", width=20, command=lambda: selectDirectory(root, label_select_directory, button_select_directory))
-button_select_directory.pack(pady=20)
-
-root.mainloop()
+main_root.mainloop()
